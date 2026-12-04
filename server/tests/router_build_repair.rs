@@ -34,3 +34,79 @@ async fn documented_todo_route_uses_shared_database_and_clock() {
     let body: Value = serde_json::from_slice(&to_bytes(response.into_body(),8192).await.unwrap()).unwrap();
     assert_eq!(body["title"], "Second");
 }
+
+async fn call(app: &axum::Router, method: &str, path: &str, data: Option<Value>) -> (StatusCode, String) {
+    let mut request = Request::builder().method(method).uri(path);
+    if data.is_some() {
+        request = request.header("content-type", "application/json");
+    }
+    let body = data.map_or_else(Body::empty, |v| Body::from(v.to_string()));
+    let response = app.clone().oneshot(request.body(body).unwrap()).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 8192).await.unwrap();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+fn make_app(dev: bool, web_index: PathBuf) -> axum::Router {
+    router(AppState::new(Db::open(Path::new(":memory:")).unwrap(), FixedClock, web_index, dev))
+}
+
+#[tokio::test]
+async fn patch_filters_deletion_and_error_responses() {
+    use serde_json::json;
+    let app = make_app(false, PathBuf::new());
+    for (key, expected) in [("filter=bogus", StatusCode::BAD_REQUEST), ("filter=done", StatusCode::OK)] {
+        assert_eq!(call(&app, "GET", &format!("/api/todos?{key}"), None).await.0, expected);
+    }
+    for invalid in [json!({}), json!({"title": ""}), json!({"title": "x".repeat(201)}),
+                    json!({"title": "valid", "description": "x".repeat(2001)})] {
+        assert_eq!(call(&app, "POST", "/api/todos", Some(invalid)).await.0, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(call(&app, "POST", "/api/todos", Some(json!({"title":"A","description":"detail"}))).await.0, StatusCode::CREATED);
+    for invalid in [json!([]), json!({}), json!({"title":null}), json!({"title":42}),
+                    json!({"title":""}), json!({"description":42}), json!({"description":"x".repeat(2001)}),
+                    json!({"status":"wrong"}), json!({"status":true})] {
+        assert_eq!(call(&app, "PATCH", "/api/todos/1", Some(invalid)).await.0, StatusCode::BAD_REQUEST);
+    }
+    let (status, body) = call(&app, "PATCH", "/api/todos/1", Some(json!({"title":"Renamed","description":null,"status":"done"}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let todo: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(todo["title"], "Renamed");
+    assert_eq!(todo["status"], "done");
+    assert!(todo.get("description").is_none());
+    for (url, count) in [("/api/todos",1), ("/api/todos?filter=done",1), ("/api/todos?filter=active",0)] {
+        let (status, body) = call(&app, "GET", url, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(serde_json::from_str::<Vec<Value>>(&body).unwrap().len(), count);
+    }
+    assert_eq!(call(&app, "PATCH", "/api/todos/99", Some(json!({"title":"Missing"}))).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&app, "PUT", "/api/todos/1", None).await.0, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(call(&app, "DELETE", "/api/todos/1", None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(call(&app, "GET", "/api/todos/1", None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&app, "DELETE", "/api/todos/1", None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(call(&app, "GET", "/api/missing", None).await.0, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn fallback_obeys_run_mode_without_serving_api_errors_as_html() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/index.html");
+    let app = make_app(true, fixture.clone());
+    let (status, body) = call(&app, "GET", "/browser-route", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Local coverage fixture"));
+    assert_eq!(call(&app, "GET", "/api/unknown", None).await.0, StatusCode::NOT_FOUND);
+    let missing = make_app(true, fixture.with_file_name("intentionally-absent.html"));
+    assert_eq!(call(&missing, "GET", "/browser-route", None).await.0, StatusCode::NOT_FOUND);
+    let release = make_app(false, fixture);
+    assert_eq!(call(&release, "GET", "/browser-route", None).await.0, StatusCode::NOT_FOUND);
+}
+
+#[test]
+fn cli_reports_invalid_binding_without_starting_a_server() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_todo-server"))
+        .args(["--db", ":memory:", "--addr", "127.0.0.1:not-a-port"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("binding 127.0.0.1:not-a-port"));
+}
