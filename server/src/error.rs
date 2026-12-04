@@ -26,7 +26,7 @@ pub enum AppError {
 impl From<DbError> for AppError {
     fn from(e: DbError) -> Self {
         match e {
-            DbError::NotFound => AppError::NotFound,
+            DbError::NotFound { .. } => AppError::NotFound,
             DbError::Internal(msg) => AppError::Internal(msg),
         }
     }
