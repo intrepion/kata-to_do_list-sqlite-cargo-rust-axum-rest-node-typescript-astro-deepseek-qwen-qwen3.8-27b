@@ -2,7 +2,6 @@
 //! `AppError` mapping. All timestamps come from `now` (the state's clock —
 //! injectable in tests).
 
-use std::time::SystemTime;
 
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::response::{IntoResponse, Response};
