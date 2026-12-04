@@ -7,7 +7,7 @@ use std::time::SystemTime;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chrono::Utc;
+use std::time::SystemTime;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -53,7 +53,7 @@ pub fn format_ts(secs: u64) -> String {
 /// `POST /api/todos` body. `description` is `Option` — omitted or `null`
 /// means "no description"; presence of the *key* only matters for PATCH.
 #[derive(Debug, Deserialize)]
-struct CreateBody {
+pub struct CreateBody {
     title: Option<String>,
     #[serde(default)]
     description: Option<String>,
@@ -108,7 +108,7 @@ fn parse_update_body(raw: &Value) -> Result<(Option<String>, bool, Option<String
 }
 
 #[derive(Debug, Deserialize)]
-struct ListQuery {
+pub struct ListQuery {
     filter: Option<String>,
 }
 
@@ -168,7 +168,7 @@ pub async fn update(State(state): State<AppState>, UrlPath(id): UrlPath<i64>, Js
         .db
         .update(id, &title, has_title, &description, has_description, &status, has_status, &now)
         .map_err(AppError::from)?
-        .ok_or_else(|| AppError::NotFound { id })?;
+        .ok_or(AppError::NotFound)?;
     Ok(Json(updated))
 }
 
@@ -177,7 +177,7 @@ pub async fn delete(State(state): State<AppState>, UrlPath(id): UrlPath<i64>) ->
     if state.db.delete(id).map_err(AppError::from)? {
         Ok(axum::http::StatusCode::NO_CONTENT)
     } else {
-        Err(AppError::NotFound { id })
+        Err(AppError::NotFound)
     }
 }
 
@@ -186,10 +186,10 @@ pub async fn delete(State(state): State<AppState>, UrlPath(id): UrlPath<i64>) ->
 // ---------------------------------------------------------------------------
 
 /// Unknown `/api/...` path → JSON 404 (not the HTML dev fallback).
-pub fn api_not_found() -> (axum::http::StatusCode, &'static str, Json<Value>) {
+pub async fn api_not_found() -> impl IntoResponse {
     (
         axum::http::StatusCode::NOT_FOUND,
-        JSON,
+        [("content-type", JSON)],
         Json(json!({"error": {"code": "not_found", "message": "route not found"}})),
     )
 }
@@ -204,7 +204,7 @@ pub async fn dev_fallback(State(state): State<AppState>) -> Response {
     if !state.dev {
         return (
             axum::http::StatusCode::NOT_FOUND,
-            JSON,
+            [("content-type", JSON)],
             Json(json!({"error": {"code": "not_found", "message": "not found"}})),
         )
             .into_response();
@@ -218,7 +218,7 @@ pub async fn dev_fallback(State(state): State<AppState>) -> Response {
             .into_response(),
         Err(e) => (
             axum::http::StatusCode::NOT_FOUND,
-            JSON,
+            [("content-type", JSON)],
             Json(json!({
                 "error": {
                     "code": "web_not_built",
@@ -228,4 +228,9 @@ pub async fn dev_fallback(State(state): State<AppState>) -> Response {
         )
             .into_response(),
     }
+}
+
+/// Unsupported methods on a known API path use the existing error type.
+pub async fn method_not_allowed() -> AppError {
+    AppError::MethodNotAllowed
 }

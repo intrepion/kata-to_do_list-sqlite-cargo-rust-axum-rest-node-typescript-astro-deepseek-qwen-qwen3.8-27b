@@ -36,22 +36,21 @@ impl From<rusqlite::Error> for DbError {
 /// The application database. Cheap to `Clone` (Arc + Mutex).
 #[derive(Clone)]
 pub struct Db {
-    conn: Arc<...>,
+    conn: Arc<Mutex<Connection>>,
 }
 
-// NOTE: filled in by the M2 implementation below (this file is the template
-// for db.rs; the real one is written in the same step).
 impl Db {
     /// Open the database, creating the schema (idempotent).
     pub fn open(path: &Path) -> Result<Self, DbError> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| DbError::Internal(format!("{}: {e}", path.display())))?;
             }
         }
         let conn = Connection::open(path).map_err(|e| DbError::Internal(format!("{}: {e}", path.display())))?;
-        conn.pragma_update(None, "journal_mode", "WAL").map_err(|e| DbError::Internal(e.to_string()))?;
+        conn.pragma_update(None, "journal_mode", "WAL").map_err(DbError::from)?;
+        conn.pragma_update(None, "foreign_keys", "ON").map_err(DbError::from)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS todos (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -71,13 +70,13 @@ impl Db {
         self.conn.lock().expect("database mutex poisoned")
     }
 
-    fn row_to_todo(row: &Row) -> Result<Todo, DbError> {
+    fn row_to_todo(row: &Row<'_>) -> rusqlite::Result<Todo> {
         Ok(Todo {
             id: row.get(0)?,
             title: row.get(1)?,
             description: row.get(2)?,
             status: TodoStatus::parse(&row.get::<_, String>(3)?)
-                .ok_or_else(|| DbError::Internal("corrupt status value in database".into()))?,
+                .ok_or_else(|| rusqlite::Error::InvalidColumnType(3, "status".into(), rusqlite::types::Type::Text))?,
             created_at: row.get(4)?,
             updated_at: row.get(5)?,
         })
@@ -85,15 +84,15 @@ impl Db {
 
     /// Create a todo. Returns the stored row (201 payload).
     pub fn create(&self, input: TodoCreate, now: &str) -> Result<Todo, DbError> {
-        let conn = self.lock();
+        let mut conn = self.lock();
         let tx = conn.transaction().map_err(DbError::from)?;
-        let id: i64 = tx
-            .execute(
+        tx.execute(
                 "INSERT INTO todos (title, description, status, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?4)",
                 params![input.title, input.description, TodoStatus::Active.as_str(), now],
             )
             .map_err(DbError::from)?;
+        let id = tx.last_insert_rowid();
         tx.commit().map_err(DbError::from)?;
         conn.query_row(
             "SELECT id, title, description, status, created_at, updated_at FROM todos WHERE id = ?1",
@@ -171,7 +170,7 @@ impl Db {
         has_status: bool,
         now: &str,
     ) -> Result<Option<Todo>, DbError> {
-        let conn = self.lock();
+        let mut conn = self.lock();
         let tx = conn.transaction().map_err(DbError::from)?;
         let current: Option<Todo> = tx
             .query_row(
@@ -184,7 +183,7 @@ impl Db {
         let current = match current {
             Some(current) => current,
             None => {
-                tx.rollback();
+                tx.rollback().map_err(DbError::from)?;
                 return Ok(None);
             }
         };
@@ -229,7 +228,7 @@ impl Db {
 
     /// Delete by id. `true` = a row was deleted.
     pub fn delete(&self, id: i64) -> Result<bool, DbError> {
-        let conn = self.lock();
+        let mut conn = self.lock();
         let tx = conn.transaction().map_err(DbError::from)?;
         let affected = tx
             .execute("DELETE FROM todos WHERE id = ?1", params![id])
