@@ -110,3 +110,39 @@ fn cli_reports_invalid_binding_without_starting_a_server() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("binding 127.0.0.1:not-a-port"));
 }
+
+#[tokio::test]
+async fn sqlite_persists_across_reopen_and_partial_patches_keep_other_fields() {
+    use serde_json::json;
+    let scratch = std::env::temp_dir().join(format!("qwen-todos-reopen-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    std::fs::create_dir(&scratch).unwrap();
+    let database = scratch.join("data").join("todos.sqlite");
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_todo-server"))
+        .arg("--db").arg(&database)
+        .args(["--addr", "127.0.0.1:not-a-port"])
+        .output().unwrap();
+    assert!(database.is_file(), "server did not initialize its SQLite file");
+    assert!(!output.status.success());
+    let open = || router(AppState::new(Db::open(&database).unwrap(), FixedClock, PathBuf::new(), false));
+    let app = open();
+    assert_eq!(call(&app, "POST", "/api/todos", Some(json!({"title":"Persist","description":"Original"}))).await.0, StatusCode::CREATED);
+    for update in [json!({"description":"Updated"}), json!({"status":"done"}), json!({"status":"active"})] {
+        assert_eq!(call(&app, "PATCH", "/api/todos/1", Some(update)).await.0, StatusCode::OK);
+    }
+    drop(app);
+    let reopened = open();
+    let (status, body) = call(&reopened, "GET", "/api/todos/1", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let todo: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(todo["title"], "Persist");
+    assert_eq!(todo["description"], "Updated");
+    assert_eq!(todo["status"], "active");
+    assert!(Db::open(&database.join("impossible-child.sqlite")).is_err());
+    drop(reopened);
+    for path in [&database, &database.with_extension("sqlite-wal"), &database.with_extension("sqlite-shm")] {
+        if path.is_file() { std::fs::remove_file(path).unwrap(); }
+    }
+    std::fs::remove_dir(database.parent().unwrap()).unwrap();
+    std::fs::remove_dir(scratch).unwrap();
+}

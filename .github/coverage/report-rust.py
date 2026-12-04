@@ -62,6 +62,21 @@ with tempfile.TemporaryDirectory(prefix="qwen-rust-coverage-") as scratch:
             counts[category][0] += row[category]["covered"]
             counts[category][1] += row[category]["count"]
         print(path.relative_to(root), {k: (row[k]["covered"], row[k]["count"]) for k in counts})
+    display = capture(tools/"llvm-cov", "show", "-show-branches=count",
+                      f"-instr-profile={profile}", exe,
+                      *(f"-object={p}" for p in objects),
+                      *(str(p) for p in sorted(rows)))
+    current_file = ""
+    previous_line = ""
+    for line in display.splitlines():
+        if line.endswith(".rs:"):
+            current_file = line
+        elif re.search(r"Branch \(", line) and re.search(r"\b(?:True|False): 0\b", line):
+            print("UNCOVERED BRANCH", current_file, line.strip())
+        elif re.match(r"^\s*\d+\|", line):
+            previous_line = line
+            if re.match(r"^\s*\d+\|\s*0\|", line):
+                print("UNCOVERED LINE", current_file, previous_line.strip())
     print("MEASURED TOTAL:", counts)
     complete = sources == rows.keys() and counts["branches"][1] > 0
     print("Authored scope:", "complete" if complete else "incomplete; no repository tally credit")
