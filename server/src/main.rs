@@ -68,13 +68,8 @@ async fn main() -> Result<(), String> {
         }
     }
 
-    let db = Db::new(&args.db).map_err(|e| format!("opening {}: {e}", args.db.display()))?;
-    println!(
-        "sqlite ready: {} (journal_mode={}, foreign_keys={})",
-        args.db.display(),
-        db.pragma("journal_mode").await.unwrap_or_else(|e| e.to_string()),
-        db.pragma("foreign_keys").await.unwrap_or_else(|e| e.to_string())
-    );
+    let db = Db::open(&args.db).map_err(|e| format!("opening {}: {e}", args.db.display()))?;
+    println!("sqlite ready: {}", args.db.display());
 
     let state = AppState::new(db, SystemClock, args.web_index, dev);
     let app = todo_server::router(state);

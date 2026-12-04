@@ -25,7 +25,7 @@ pub mod handlers;
 pub mod models;
 pub mod state;
 
-use axum::routing::{delete, get, patch, post, put};
+use axum::routing::get;
 use axum::Router;
 use serde_json::{json, Value};
 use tower_http::cors::CorsLayer;
@@ -46,7 +46,7 @@ pub fn router(state: AppState) -> Router {
     // forbids.
     let api = Router::new()
         .route(
-            "/api/todos",
+            "/todos",
             get(handlers::list)
                 .post(handlers::create)
                 .put(method_not_allowed)
@@ -54,7 +54,7 @@ pub fn router(state: AppState) -> Router {
                 .delete(method_not_allowed),
         )
         .route(
-            "/api/todos/{id}",
+            "/todos/{id}",
             get(handlers::get)
                 .patch(handlers::update)
                 .delete(handlers::delete)
@@ -76,5 +76,5 @@ pub fn router(state: AppState) -> Router {
 
 /// JSON error envelope, fixed shape (ADR-0002).
 pub fn error_envelope(code: &str, message: &str) -> Json<Value> {
-    Json(json!({ "error": { "code", message } }))
+    Json(json!({ "error": { "code": code, "message": message } }))
 }
