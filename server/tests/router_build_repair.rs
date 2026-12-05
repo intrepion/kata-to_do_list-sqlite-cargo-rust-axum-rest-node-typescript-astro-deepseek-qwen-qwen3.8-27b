@@ -146,3 +146,98 @@ async fn sqlite_persists_across_reopen_and_partial_patches_keep_other_fields() {
     std::fs::remove_dir(database.parent().unwrap()).unwrap();
     std::fs::remove_dir(scratch).unwrap();
 }
+
+#[tokio::test]
+async fn system_clock_returns_utc_and_explicit_all_includes_active_and_completed() {
+    use serde_json::json;
+    use todo_server::handlers::{format_ts, SystemClock};
+
+    let app = router(AppState::new(
+        Db::open(Path::new(":memory:")).unwrap(),
+        SystemClock,
+        PathBuf::new(),
+        false,
+    ));
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/api/todos",
+        Some(json!({"title": "Clock check"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let todo: Value = serde_json::from_str(&body).unwrap();
+    let created = todo["created_at"].as_str().unwrap();
+    assert!(created.ends_with('Z'), "{created}");
+    assert_eq!(created, todo["updated_at"].as_str().unwrap());
+    let stamp = chrono::DateTime::parse_from_rfc3339(created).unwrap();
+    assert_eq!(stamp.timestamp_subsec_nanos(), 0);
+    assert_eq!(format_ts(0), "1970-01-01T00:00:00Z");
+    assert_eq!(format_ts(i64::MAX as u64), "1970-01-01T00:00:00Z");
+
+    assert_eq!(
+        call(
+            &app,
+            "POST",
+            "/api/todos",
+            Some(json!({"title": "Already finished"}))
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        call(
+            &app,
+            "PATCH",
+            "/api/todos/2",
+            Some(json!({"status": "done"}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let (status, body) = call(&app, "PATCH", "/api/todos/1", Some(json!({"status": null}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("omit the key to leave it unchanged"));
+    let (status, body) = call(&app, "GET", "/api/todos?filter=all", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let all: Vec<Value> = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        all.iter()
+            .map(|todo| todo["status"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["done", "active"]
+    );
+}
+
+#[test]
+fn cli_does_not_replace_a_file_that_blocks_the_database_parent() {
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let root = std::env::temp_dir().join(format!(
+        "qwen-todo-path-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir(&root).unwrap();
+    let root = Scratch(root);
+    let existing = root.0.join("parent-file");
+    std::fs::write(&existing, b"preserve me").unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_todo-server"))
+        .arg("--db")
+        .arg(existing.join("todos.sqlite"))
+        .args(["--addr", "127.0.0.1:0"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("creating db dir"));
+    assert_eq!(std::fs::read(&existing).unwrap(), b"preserve me");
+}
