@@ -241,3 +241,111 @@ fn cli_does_not_replace_a_file_that_blocks_the_database_parent() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("creating db dir"));
     assert_eq!(std::fs::read(&existing).unwrap(), b"preserve me");
 }
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        let root = std::env::temp_dir().join(format!(
+            "qwen-todos-fixture-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        Self(root)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn cli_reports_a_database_unavailable_at_the_requested_path() {
+    let scratch = Scratch::new();
+    for path in [Path::new("."), scratch.0.ancestors().last().unwrap()] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_todo-server"))
+            .current_dir(&scratch.0)
+            .env_remove("RUST_LOG")
+            .arg("--db")
+            .arg(path)
+            .args(["--addr", "127.0.0.1:0"])
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains(&format!("opening {}:", path.display())));
+        assert!(scratch.0.is_dir());
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("listening"));
+    }
+}
+
+#[test]
+fn sqlite_reports_an_incompatible_schema_without_replacing_data() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("legacy.sqlite");
+    let original = rusqlite::Connection::open(&path).unwrap();
+    original
+        .execute_batch("CREATE TABLE todos (old_title TEXT); INSERT INTO todos VALUES ('keep');")
+        .unwrap();
+
+    let Err(error) = Db::open(&path) else {
+        panic!("an incompatible schema must not silently start");
+    };
+    assert!(matches!(error, todo_server::db::DbError::Internal(_)));
+    let retained: String = original
+        .query_row("SELECT old_title FROM todos", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(retained, "keep");
+}
+
+#[tokio::test]
+async fn unreadable_legacy_status_is_a_database_error_not_a_missing_todo() {
+    let scratch = Scratch::new();
+    let path = scratch.0.join("legacy.sqlite");
+    let legacy = rusqlite::Connection::open(&path).unwrap();
+    legacy
+        .execute_batch(
+            "CREATE TABLE todos (
+            id INTEGER PRIMARY KEY, title TEXT NOT NULL, description TEXT,
+            status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        INSERT INTO todos VALUES (1, 'Legacy todo', NULL, 'archived', 'old', 'old');",
+        )
+        .unwrap();
+    let app = router(AppState::new(
+        Db::open(&path).unwrap(),
+        FixedClock,
+        PathBuf::new(),
+        false,
+    ));
+
+    let (status, body) = call(&app, "GET", "/api/todos/1", None).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(serde_json::from_str::<Value>(&body).unwrap()["error"].is_string());
+    assert_eq!(
+        call(&app, "GET", "/api/todos/2", None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let status: String = legacy
+        .query_row("SELECT status FROM todos WHERE id=1", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(status, "archived");
+}
+
+#[tokio::test]
+async fn public_error_envelope_serializes_code_and_message() {
+    use axum::response::IntoResponse;
+    let response = todo_server::error_envelope("not_found", "todo not found").into_response();
+    assert_eq!(response.headers()["content-type"], "application/json");
+    let body = to_bytes(response.into_body(), 8192).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        serde_json::json!({"error":{"code":"not_found","message":"todo not found"}})
+    );
+}
